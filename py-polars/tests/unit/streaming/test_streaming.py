@@ -656,6 +656,7 @@ def test_streaming_select_eval_morsel_split_31601(
     for e in [
         pl.col("a").arr.eval(pl.element().sin()),
         pl.col("l").list.eval(pl.element() * 2),
+        pl.col("l").list.eval(pl.len()),
     ]:
         out = df.lazy().select(e).collect(engine="streaming")
         assert out.n_chunks() > 1
