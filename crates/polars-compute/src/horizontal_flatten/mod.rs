@@ -5,6 +5,7 @@ use polars_arrow::array::{
 };
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::datatypes::{ArrowDataType, PhysicalType};
+use polars_arrow::types::NativeType;
 use polars_arrow::with_match_primitive_type_full;
 use strength_reduce::StrengthReducedUsize;
 mod struct_;
@@ -44,15 +45,24 @@ pub unsafe fn horizontal_flatten_unchecked(
             dtype,
         )),
         Primitive(primitive) => with_match_primitive_type_full!(primitive, |$T| {
-            Box::new(horizontal_flatten_unchecked_impl_generic(
-                &arrays
-                    .iter()
-                    .map(|x| x.as_any().downcast_ref::<PrimitiveArray<$T>>().unwrap().clone())
-                    .collect::<Vec<_>>(),
-                widths,
-                output_height,
-                dtype
-            ))
+            let arrays = arrays
+                .iter()
+                .map(|x| x.as_any().downcast_ref::<PrimitiveArray<$T>>().unwrap().clone())
+                .collect::<Vec<_>>();
+            let no_broadcast_or_nulls = arrays
+                .iter()
+                .zip(widths)
+                .all(|(arr, width)| arr.len() == output_height * width && arr.null_count() == 0);
+            if no_broadcast_or_nulls {
+                Box::new(horizontal_flatten_primitive_no_nulls(&arrays, widths, output_height, dtype))
+            } else {
+                Box::new(horizontal_flatten_unchecked_impl_generic(
+                    &arrays,
+                    widths,
+                    output_height,
+                    dtype
+                ))
+            }
         }),
         LargeBinary => Box::new(horizontal_flatten_unchecked_impl_generic(
             &arrays
@@ -124,6 +134,55 @@ pub unsafe fn horizontal_flatten_unchecked(
         )),
         t => unimplemented!("horizontal_flatten not supported for data type {:?}", t),
     }
+}
+
+/// Fast path for primitive arrays without nulls or broadcasting: copies the values straight
+/// into the output instead of going through an iterator of optional values.
+fn horizontal_flatten_primitive_no_nulls<T: NativeType>(
+    arrays: &[PrimitiveArray<T>],
+    widths: &[usize],
+    output_height: usize,
+    dtype: &ArrowDataType,
+) -> PrimitiveArray<T> {
+    let out_row_width: usize = widths.iter().sum();
+    let out_len = out_row_width.checked_mul(output_height).unwrap();
+    let mut out: Vec<T> = Vec::with_capacity(out_len);
+
+    if widths.iter().all(|w| *w == 1) {
+        // Every input contributes one value per row, e.g. `concat_arr(x, y)`.
+        let values = arrays
+            .iter()
+            .map(|a| a.values().as_slice())
+            .collect::<Vec<_>>();
+        match values.as_slice() {
+            [a, b] => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    out.push(*x);
+                    out.push(*y);
+                }
+            },
+            _ => {
+                for i in 0..output_height {
+                    out.extend(values.iter().map(|v| v[i]));
+                }
+            },
+        }
+    } else {
+        let values = arrays
+            .iter()
+            .zip(widths)
+            .map(|(a, w)| a.values().as_slice().chunks_exact(*w))
+            .collect::<Vec<_>>();
+        let mut rows = values;
+        for _ in 0..output_height {
+            for row in rows.iter_mut() {
+                out.extend_from_slice(row.next().unwrap());
+            }
+        }
+    }
+
+    debug_assert_eq!(out.len(), out_len);
+    PrimitiveArray::new(dtype.clone(), out.into(), None)
 }
 
 unsafe fn horizontal_flatten_unchecked_impl_generic<T>(

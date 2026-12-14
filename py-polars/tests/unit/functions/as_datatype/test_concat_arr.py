@@ -241,3 +241,39 @@ def test_concat_arr_binary_offset() -> None:
         pl.concat_arr(enc.first(), enc.first()).cast(pl.Array(pl.Binary, 2))
     )
     assert_frame_equal(out, df.select(pl.concat_arr(bin.first(), bin.first())))
+
+
+@pytest.mark.parametrize(
+    "dtype", [pl.Int8, pl.Int64, pl.UInt32, pl.Float32, pl.Float64]
+)
+def test_concat_arr_numeric_no_nulls_31604(dtype: pl.DataType) -> None:
+    df = pl.DataFrame(
+        {"x": [1, 2, 3, 4], "y": [5, 6, 7, 8], "z": [9, 10, 11, 12]},
+        schema={"x": dtype, "y": dtype, "z": dtype},
+    )
+    df = df.with_columns(xy=pl.concat_arr("x", "y"))
+
+    assert_series_equal(
+        df.select(pl.concat_arr("x", "y")).to_series(),
+        pl.Series("x", [[1, 5], [2, 6], [3, 7], [4, 8]], dtype=pl.Array(dtype, 2)),
+    )
+    assert_series_equal(
+        df.select(pl.concat_arr("x", "y", "z")).to_series(),
+        pl.Series(
+            "x",
+            [[1, 5, 9], [2, 6, 10], [3, 7, 11], [4, 8, 12]],
+            dtype=pl.Array(dtype, 3),
+        ),
+    )
+    assert_series_equal(
+        df.select(pl.concat_arr("z", "xy")).to_series(),
+        pl.Series(
+            "z",
+            [[9, 1, 5], [10, 2, 6], [11, 3, 7], [12, 4, 8]],
+            dtype=pl.Array(dtype, 3),
+        ),
+    )
+    assert_series_equal(
+        df.slice(1, 2).select(pl.concat_arr("xy", "z")).to_series(),
+        pl.Series("xy", [[2, 6, 10], [3, 7, 11]], dtype=pl.Array(dtype, 3)),
+    )
