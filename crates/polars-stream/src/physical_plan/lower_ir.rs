@@ -227,22 +227,37 @@ pub struct StreamingLowerIRContext<'a> {
 /// Whether `node` is cheap enough that splitting the input into morsels costs more than
 /// it saves, e.g. a column, the length, or an `eval` that only unnests struct fields.
 fn is_trivial_select_expr(node: Node, expr_arena: &Arena<AExpr>) -> bool {
-    expr_arena.iter(node).all(|(_, e)| match e {
-        AExpr::Len
-        | AExpr::Column(_)
-        | AExpr::StructField(_)
-        | AExpr::Element
-        | AExpr::EvalColumn(_)
-        | AExpr::Function {
+    match expr_arena.get(node) {
+        AExpr::Len | AExpr::Column(_) | AExpr::StructField(_) => true,
+        AExpr::Eval {
+            expr,
+            evaluation,
+            columns,
+            ..
+        } => {
+            is_trivial_select_expr(*expr, expr_arena)
+                && is_trivial_eval_body(*evaluation, expr_arena)
+                && columns
+                    .iter()
+                    .all(|c| is_trivial_select_expr(c.node(), expr_arena))
+        },
+        _ => false,
+    }
+}
+
+/// Whether the `evaluation` of an `eval` only selects (struct fields of) its elements.
+fn is_trivial_eval_body(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    match expr_arena.get(node) {
+        AExpr::Element | AExpr::EvalColumn(_) | AExpr::StructField(_) => true,
+        AExpr::Function {
+            input,
             function: IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(_)),
             ..
-        } => true,
-        // The walker enters `expr` and `evaluation`, but not `columns`.
-        AExpr::Eval { columns, .. } => columns
+        } => input
             .iter()
-            .all(|c| is_trivial_select_expr(c.node(), expr_arena)),
+            .all(|e| is_trivial_eval_body(e.node(), expr_arena)),
         _ => false,
-    })
+    }
 }
 
 #[recursive::recursive]
