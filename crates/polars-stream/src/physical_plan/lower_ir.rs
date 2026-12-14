@@ -24,8 +24,8 @@ use polars_plan::dsl::{CallbackSinkType, ExtraColumnsPolicy, FileScanIR, SinkTyp
 use polars_plan::plans::expr_ir::{ExprIR, OutputName};
 use polars_plan::plans::prune::prune_plan;
 use polars_plan::plans::{
-    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, LiteralValue, column_value_range, into_column,
-    window_exprs_match_keys, write_ir_non_recursive,
+    AExpr, DynamicPred, FunctionIR, IR, IRAggExpr, IRFunctionExpr, LiteralValue,
+    column_value_range, into_column, window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
 use polars_utils::aliases::{PlIndexMap, PlIndexSet};
@@ -224,6 +224,42 @@ pub struct StreamingLowerIRContext<'a> {
     pub recursive_inputs: Option<&'a RecursiveInputs>,
 }
 
+/// Whether `node` is cheap enough that splitting the input into morsels costs more than
+/// it saves, e.g. a column, the length, or an `eval` that only unnests struct fields.
+fn is_trivial_select_expr(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    match expr_arena.get(node) {
+        AExpr::Len | AExpr::Column(_) | AExpr::StructField(_) => true,
+        AExpr::Eval {
+            expr,
+            evaluation,
+            columns,
+            ..
+        } => {
+            is_trivial_select_expr(*expr, expr_arena)
+                && is_trivial_eval_body(*evaluation, expr_arena)
+                && columns
+                    .iter()
+                    .all(|c| is_trivial_select_expr(c.node(), expr_arena))
+        },
+        _ => false,
+    }
+}
+
+/// Whether the `evaluation` of an `eval` only selects (struct fields of) its elements.
+fn is_trivial_eval_body(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    match expr_arena.get(node) {
+        AExpr::Element | AExpr::EvalColumn(_) | AExpr::StructField(_) => true,
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::StructExpr(IRStructFunction::FieldByName(_)),
+            ..
+        } => input
+            .iter()
+            .all(|e| is_trivial_eval_body(e.node(), expr_arena)),
+        _ => false,
+    }
+}
+
 #[recursive::recursive]
 #[allow(clippy::too_many_arguments)]
 pub fn lower_ir(
@@ -330,12 +366,10 @@ fn lower_ir_inner(
         IR::Select { input, expr, .. } => {
             let selectors = expr.clone();
 
-            if selectors.iter().all(|e| {
-                matches!(
-                    expr_arena.get(e.node()),
-                    AExpr::Len | AExpr::Column(_) | AExpr::Eval { .. } | AExpr::StructField(_)
-                )
-            }) {
+            if selectors
+                .iter()
+                .all(|e| is_trivial_select_expr(e.node(), expr_arena))
+            {
                 disable_morsel_split.get_or_insert(true);
             }
 

@@ -636,3 +636,32 @@ print("OK", end="")
         timeout=30,
     )
     assert out == b"OK"
+
+
+def test_streaming_select_eval_morsel_split_31601(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "10")
+    df = pl.DataFrame(
+        {
+            "a": pl.Series(
+                [[float(i)] * 2 for i in range(100)], dtype=pl.Array(pl.Float64, 2)
+            ),
+            "l": [[float(i)] * 2 for i in range(100)],
+            "s": [[{"f": i}] for i in range(100)],
+        }
+    ).rechunk()
+
+    # An evaluation that does work is split into morsels.
+    for e in [
+        pl.col("a").arr.eval(pl.element().sin()),
+        pl.col("l").list.eval(pl.element() * 2),
+    ]:
+        out = df.lazy().select(e).collect(engine="streaming")
+        assert out.n_chunks() > 1
+
+    # Only unnesting struct fields is not.
+    q = df.lazy().select(pl.col("s").list.eval(pl.element().struct.field("f")))
+    out = q.collect(engine="streaming")
+    assert out.n_chunks() == 1
+    assert_frame_equal(out, q.collect(engine="in-memory"))
